@@ -92,6 +92,21 @@ class ConsumedPayment(Base):
     consumed_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
+class X402Payment(Base):
+    """A settled x402 payment, keyed by its signed payload.
+
+    A resend of the same signed payment (client timeout, disconnect, lost
+    answer) is answered with this settlement instead of a bare refusal.
+    """
+
+    __tablename__ = "x402_payments"
+
+    payment_ref = Column(String(64), primary_key=True)
+    transaction = Column(String(128), nullable=False)
+    settlement = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
 class PendingSubmission(Base):
     """Form payload saved with the submission invoice.
 

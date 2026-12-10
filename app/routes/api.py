@@ -1,4 +1,3 @@
-import json
 import logging
 import math
 import secrets
@@ -1147,7 +1146,7 @@ async def build_service_analytics(db: AsyncSession, slug: str) -> ServiceAnalyti
              responses={402: _402_RESPONSE},
              openapi_extra=_payment_extra(settings.AUTH_BULK_PRICE_USD, "Bulk export all services"))
 async def bulk_export(request: Request, db: AsyncSession = Depends(get_db)):
-    settlement = await require_payment(
+    await require_payment(
         request=request,
         amount_sats=settings.AUTH_BULK_PRICE_SATS,
         price_usd=settings.AUTH_BULK_PRICE_USD,
@@ -1159,14 +1158,8 @@ async def bulk_export(request: Request, db: AsyncSession = Depends(get_db)):
         .where(Service.status != "purged")
         .order_by(Service.id)
     )
-    data = [ServiceOut.model_validate(s) for s in result.scalars().all()]
-    if settlement:
-        from fastapi.responses import JSONResponse
-        return JSONResponse(
-            content=[d.model_dump(mode="json") for d in data],
-            headers={"PAYMENT-RESPONSE": json.dumps(settlement)},
-        )
-    return data
+    # PAYMENT-RESPONSE and Cache-Control are added by apply_paid_headers.
+    return [ServiceOut.model_validate(s) for s in result.scalars().all()]
 
 
 @router.get("/categories", response_model=list[CategoryOut],

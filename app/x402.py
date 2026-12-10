@@ -4,14 +4,20 @@ Implements the x402 v2 protocol directly (no heavy web3/ethers deps).
 The protocol is JSON + base64 + HTTP calls to the facilitator (xpay.sh).
 """
 
+import asyncio
 import base64
+import hashlib
 import json
 import logging
 
 import httpx
 from fastapi import HTTPException, Request
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.models import X402Payment
 
 logger = logging.getLogger("satring.x402")
 
@@ -109,6 +115,7 @@ def build_payment_required(
     description: str,
     resource_url: str = "https://satring.com/api",
     method: str = "GET",
+    error: str | None = None,
 ) -> str:
     """Build base64-encoded PaymentRequired JSON per x402 v2 spec.
 
@@ -118,6 +125,7 @@ def build_payment_required(
     """
     payload = {
         "x402Version": 2,
+        **({"error": error} if error else {}),
         "resource": {
             "url": resource_url,
             "description": description,
@@ -137,13 +145,49 @@ def build_payment_required(
 def parse_payment_signature(header_value: str) -> dict | None:
     """Base64-decode and JSON-parse the PAYMENT-SIGNATURE header.
 
-    Returns the parsed dict, or None on any failure.
+    Returns the parsed dict, or None on any failure or when the JSON is not
+    an object (an array, string, number, null or boolean).
     """
     try:
         decoded = base64.b64decode(header_value)
-        return json.loads(decoded)
+        parsed = json.loads(decoded)
     except Exception:
         return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def encode_payment_response(settlement: dict) -> str:
+    """Base64-encoded JSON for the PAYMENT-RESPONSE header (x402 v2)."""
+    clean = {k: v for k, v in settlement.items() if not k.startswith("_")}
+    return base64.b64encode(json.dumps(clean).encode()).decode()
+
+
+def payment_ref(payment_payload: dict) -> str:
+    """Stable key for one signed payment: sha256 of its scheme payload."""
+    inner = payment_payload.get("payload")
+    canonical = json.dumps(inner, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def payment_label(payment_payload: dict) -> str:
+    """What the buyer can reconcile against: the EVM authorization nonce,
+    else the signed transaction, else our payment_ref."""
+    inner = payment_payload.get("payload") or {}
+    auth = inner.get("authorization") if isinstance(inner, dict) else None
+    if isinstance(auth, dict) and isinstance(auth.get("nonce"), str):
+        return auth["nonce"]
+    if isinstance(inner, dict) and isinstance(inner.get("transaction"), str):
+        return inner["transaction"][:128]
+    return payment_ref(payment_payload)
+
+
+def _well_formed(payment_payload: dict) -> bool:
+    """A v2 PaymentPayload: a non-empty `payload` object and an `accepted` object."""
+    return (
+        isinstance(payment_payload.get("payload"), dict)
+        and bool(payment_payload["payload"])
+        and isinstance(payment_payload.get("accepted"), dict)
+    )
 
 
 async def verify_and_settle_x402(
@@ -215,7 +259,11 @@ async def verify_and_settle_x402(
         if not settle_data.get("success"):
             reason = settle_data.get("errorReason", "unknown")
             logger.error(f"x402 settle rejected: {reason} | full response: {settle_data}")
-            raise HTTPException(status_code=402, detail=f"x402 settlement rejected: {reason}")
+            raise HTTPException(
+                status_code=402,
+                detail=f"x402 settlement rejected: {reason}",
+                headers={"X-Settle-Transaction": str(settle_data.get("transaction") or "")},
+            )
 
         tx_hash = settle_data.get("transaction", "")
         payer = settle_data.get("payer", "")
@@ -224,14 +272,61 @@ async def verify_and_settle_x402(
         return settle_data
 
 
+def _x402_error(
+    status: int,
+    error: str,
+    request: Request,
+    price_usd: str,
+    description: str,
+    **extra,
+) -> HTTPException:
+    """An x402 refusal with a structured body and a PAYMENT-REQUIRED header
+    carrying `error`, per the v2 HTTP transport's error handling."""
+    headers = {
+        "PAYMENT-REQUIRED": build_payment_required(
+            price_usd, description, str(request.url), request.method, error=error,
+        ),
+        "Cache-Control": "no-store",
+    }
+    settlement = extra.pop("settlement", None)
+    if settlement:
+        headers["PAYMENT-RESPONSE"] = encode_payment_response(settlement)
+    body = {"x402Version": 2, "error": error, **{k: v for k, v in extra.items() if v}}
+    return HTTPException(status_code=status, detail=body, headers=headers)
+
+
+async def _settle_and_record(
+    payload: dict, requirements: dict, ref: str, bind,
+) -> dict:
+    """Verify and settle, then store the settlement under the payment's ref.
+
+    Runs shielded from request cancellation, on its own session, so a client
+    that disconnects mid-settlement still has its settlement recorded and
+    can fetch it by resending the same payment.
+    """
+    settlement = await verify_and_settle_x402(payload, requirements)
+    tx = settlement.get("transaction", "")
+    if tx and bind is not None:
+        async with AsyncSession(bind=bind, expire_on_commit=False) as s:
+            s.add(X402Payment(payment_ref=ref, transaction=tx, settlement=json.dumps(settlement)))
+            try:
+                await s.commit()
+            except IntegrityError:
+                await s.rollback()
+    return settlement
+
+
 async def require_x402(
     request: Request,
     price_usd: str,
     description: str,
+    db: AsyncSession | None = None,
 ) -> dict | None:
     """Check for PAYMENT-SIGNATURE header. If absent, raise 402 with PAYMENT-REQUIRED.
 
     If present, verify and settle via facilitator. Return settlement dict on success.
+    A resend of a payment that already settled is refused with 402 and a
+    PAYMENT-RESPONSE naming the original transaction (never served twice).
     """
     sig_header = request.headers.get("payment-signature")
 
@@ -245,11 +340,36 @@ async def require_x402(
             headers={"PAYMENT-REQUIRED": payment_required},
         )
 
-    # Parse and verify the payment signature
+    # Parse and validate before any facilitator call.
     payload = parse_payment_signature(sig_header)
-    if not payload:
-        raise HTTPException(status_code=400, detail="Invalid PAYMENT-SIGNATURE header encoding")
+    if payload is None or not _well_formed(payload):
+        raise _x402_error(400, "invalid_payment", request, price_usd, description)
+
+    ref = payment_ref(payload)
+    label = payment_label(payload)
+
+    # A payment we already settled: name its transaction instead of a bare refusal.
+    if db is not None:
+        prior = (await db.execute(
+            select(X402Payment).where(X402Payment.payment_ref == ref)
+        )).scalar_one_or_none()
+        if prior is not None:
+            logger.info(f"x402 resend of settled payment: tx={prior.transaction}")
+            raise _x402_error(
+                402, "payment_already_used", request, price_usd, description,
+                payment=label, transaction=prior.transaction,
+                settlement=json.loads(prior.settlement),
+            )
 
     requirements = _build_requirements_object(price_usd)
-    result = await verify_and_settle_x402(payload, requirements)
-    return result
+    task = asyncio.ensure_future(_settle_and_record(
+        payload, requirements, ref, db.bind if db is not None else None,
+    ))
+    try:
+        return await asyncio.shield(task)
+    except HTTPException as e:
+        tx = (e.headers or {}).get("X-Settle-Transaction", "")
+        raise _x402_error(
+            e.status_code, str(e.detail), request, price_usd, description,
+            payment=label, transaction=tx,
+        )

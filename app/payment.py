@@ -21,7 +21,7 @@ from fastapi.responses import JSONResponse
 from app.config import settings, payments_enabled, x402_enabled
 from app.l402 import require_l402, create_invoice, mint_macaroon, check_and_consume_payment
 from app.mpp import require_mpp, build_mpp_challenge, build_receipt
-from app.x402 import require_x402, build_payment_required
+from app.x402 import require_x402, build_payment_required, encode_payment_response
 
 logger = logging.getLogger("satring.payment")
 
@@ -36,6 +36,24 @@ def attach_payment_receipt(response: JSONResponse, settlement: dict | None) -> J
             response.headers["Payment-Receipt"] = build_receipt(payment_hash)
             response.headers["Cache-Control"] = "private"
     return response
+
+
+PAID_STATE = "paid_settlement"
+
+
+def apply_paid_headers(request: Request, response) -> None:
+    """On a paid response: PAYMENT-RESPONSE for x402, and never cacheable by
+    a shared cache (Cache-Control: private, Vary on the payment headers).
+
+    Called from the app's response middleware, so every paid route gets it.
+    """
+    settlement = getattr(request.state, PAID_STATE, None)
+    if settlement is None:
+        return
+    if settlement.get("_protocol") == "x402":
+        response.headers["PAYMENT-RESPONSE"] = encode_payment_response(settlement)
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Vary"] = "Authorization, PAYMENT-SIGNATURE"
 
 
 async def require_payment(
@@ -64,6 +82,7 @@ async def require_payment(
     # L402 auth header present: delegate to L402 handler
     if has_l402:
         await require_l402(request=request, db=db, amount_sats=amount_sats, memo=memo)
+        setattr(request.state, PAID_STATE, {"_protocol": "l402"})
         return None
 
     # MPP Payment auth header present: delegate to MPP handler
@@ -72,6 +91,7 @@ async def require_payment(
         # Return receipt info so callers can attach Payment-Receipt header
         if mpp_result:
             mpp_result["_protocol"] = "mpp"
+        setattr(request.state, PAID_STATE, mpp_result or {"_protocol": "mpp"})
         return mpp_result
 
     # x402 payment signature present: delegate to x402 handler
@@ -80,6 +100,7 @@ async def require_payment(
             request=request,
             price_usd=price_usd,
             description=memo,
+            db=db,
         )
 
         # SECURITY: Record tx hash to prevent replay of the same settlement.
@@ -95,9 +116,12 @@ async def require_payment(
                 logger.warning(f"x402 replay blocked: tx={tx_hash}")
                 raise HTTPException(
                     status_code=402,
-                    detail="x402 payment already consumed",
+                    detail={"x402Version": 2, "error": "payment_already_used", "transaction": tx_hash},
+                    headers={"PAYMENT-RESPONSE": encode_payment_response(settlement)},
                 )
 
+        settlement["_protocol"] = "x402"
+        setattr(request.state, PAID_STATE, settlement)
         return settlement
 
     # No auth headers: return 402 challenge with all configured protocols.

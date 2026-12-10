@@ -311,3 +311,114 @@ class TestLightningOutageFallback:
              patch("app.payment.create_invoice", new_callable=AsyncMock, side_effect=down):
             resp = await payment_client.post("/api/v1/services", json=self.SUBMIT_BODY)
         assert resp.status_code == 502
+
+
+# ---------------------------------------------------------------------------
+# x402 conformance: PAYMENT-RESPONSE, caching, malformed headers, resends, HEAD
+# ---------------------------------------------------------------------------
+
+import base64 as _b64
+import json as _json
+
+
+def _sig(nonce: str = "0x" + "11" * 32, **over) -> str:
+    payload = {
+        "x402Version": 2,
+        "accepted": {"scheme": "exact", "network": "eip155:8453"},
+        "payload": {"signature": "0xsig", "authorization": {"nonce": nonce}},
+        **over,
+    }
+    return _b64.b64encode(_json.dumps(payload).encode()).decode()
+
+
+def _b64json(value) -> str:
+    return _b64.b64encode(_json.dumps(value).encode()).decode()
+
+
+class TestX402Conformance:
+    URL = "/api/v1/analytics"
+
+    def _env(self):
+        return (
+            patch.object(settings, "AUTH_ROOT_KEY", "conf-test-key"),
+            patch.object(settings, "X402_PAY_TO", "0x" + "ab" * 20),
+        )
+
+    @pytest.mark.asyncio
+    async def test_paid_response_has_receipt_and_is_private(self, payment_client):
+        settle = AsyncMock(return_value={"success": True, "transaction": "0xtx1", "network": "eip155:8453"})
+        a, b = self._env()
+        with a, b, patch("app.x402.verify_and_settle_x402", settle):
+            resp = await payment_client.get(self.URL, headers={"PAYMENT-SIGNATURE": _sig()})
+        assert resp.status_code == 200
+        receipt = _json.loads(_b64.b64decode(resp.headers["payment-response"]))
+        assert receipt["transaction"] == "0xtx1"
+        assert "_protocol" not in receipt
+        assert "private" in resp.headers["cache-control"]
+        assert "PAYMENT-SIGNATURE" in resp.headers["vary"]
+
+    @pytest.mark.asyncio
+    async def test_resend_names_original_transaction(self, payment_client):
+        settle = AsyncMock(return_value={"success": True, "transaction": "0xtx2"})
+        a, b = self._env()
+        sig = _sig("0x" + "22" * 32)
+        with a, b, patch("app.x402.verify_and_settle_x402", settle):
+            first = await payment_client.get(self.URL, headers={"PAYMENT-SIGNATURE": sig})
+            again = await payment_client.get(self.URL, headers={"PAYMENT-SIGNATURE": sig})
+        assert first.status_code == 200
+        assert again.status_code == 402
+        assert settle.await_count == 1
+        assert _json.loads(_b64.b64decode(again.headers["payment-response"]))["transaction"] == "0xtx2"
+        assert again.json()["detail"]["transaction"] == "0xtx2"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("header", [
+        _b64json([1, 2, 3]), _b64json("payment"), _b64json(42), _b64json(None),
+        _b64json(True), _b64json({}),
+        _b64json({"x402Version": 2, "accepted": None, "payload": None}),
+        "%%%not-base64%%%", _b64.b64encode(b"not json").decode(),
+    ])
+    async def test_malformed_header_400_structured(self, payment_client, header):
+        settle = AsyncMock()
+        a, b = self._env()
+        with a, b, patch("app.x402.verify_and_settle_x402", settle):
+            resp = await payment_client.get(self.URL, headers={"PAYMENT-SIGNATURE": header})
+        assert resp.status_code == 400
+        required = _json.loads(_b64.b64decode(resp.headers["payment-required"]))
+        assert required["error"] == "invalid_payment"
+        settle.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_pending_settlement_surfaces_payment(self, payment_client):
+        from fastapi import HTTPException
+        nonce = "0x" + "33" * 32
+        pending = HTTPException(
+            status_code=402, detail="x402 settlement rejected: settlement_pending",
+            headers={"X-Settle-Transaction": "0xpending"},
+        )
+        a, b = self._env()
+        with a, b, patch("app.x402.verify_and_settle_x402", AsyncMock(side_effect=pending)):
+            resp = await payment_client.get(self.URL, headers={"PAYMENT-SIGNATURE": _sig(nonce)})
+        assert resp.status_code == 402
+        detail = resp.json()["detail"]
+        assert detail["transaction"] == "0xpending"
+        assert detail["payment"] == nonce
+        assert "x-settle-transaction" not in resp.headers
+
+    @pytest.mark.asyncio
+    async def test_unpaid_head_is_405(self, payment_client):
+        a, b = self._env()
+        with a, b:
+            resp = await payment_client.head(self.URL)
+        assert resp.status_code == 405
+
+    @pytest.mark.asyncio
+    async def test_bulk_payment_response_is_base64(self, payment_client):
+        settle = AsyncMock(return_value={"success": True, "transaction": "0xtx3"})
+        a, b = self._env()
+        with a, b, patch("app.x402.verify_and_settle_x402", settle):
+            resp = await payment_client.get(
+                "/api/v1/services/bulk", headers={"PAYMENT-SIGNATURE": _sig("0x" + "44" * 32)},
+            )
+        assert resp.status_code == 200
+        assert _json.loads(_b64.b64decode(resp.headers["payment-response"]))["transaction"] == "0xtx3"

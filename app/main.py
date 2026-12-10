@@ -15,6 +15,7 @@ from sqlalchemy import select
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.config import settings
+from app.payment import apply_paid_headers
 from app.database import init_db, async_session
 from app.models import Category
 from app.health import start_health_task, stop_health_task
@@ -49,6 +50,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
+        apply_paid_headers(request, response)
         return response
 
 
@@ -383,6 +385,10 @@ async def redirect_api_root(request: Request, path: str):
     """Redirect /api/... -> /api/v1/... for bare /api/ and /api hits.
     Skip paths that already contain v1/ to prevent redirect loops."""
     if path.startswith("v1/") or path == "v1":
+        # HEAD on a /api/v1 route lands here (its routes are GET-only). Refuse
+        # it with 405 so an unpaid HEAD on a paid route never looks like a 404.
+        if request.method == "HEAD":
+            raise HTTPException(status_code=405, detail="Method Not Allowed", headers={"Allow": "GET"})
         raise HTTPException(status_code=404, detail="Not found")
     qs = str(request.url.query)
     target = f"/api/v1/{path}"
