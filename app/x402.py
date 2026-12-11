@@ -31,6 +31,29 @@ def _usd_to_usdc_units(price_usd: str) -> str:
     return str(int(Decimal(price_usd) * 10**6))
 
 
+# EIP-712 domain (name, version) of known x402 assets, keyed by lowercase
+# address. Read on chain with name() and version(); the name differs between
+# networks, and a payment signed for the wrong name is refused.
+_KNOWN_ASSET_DOMAINS: dict[str, tuple[str, str]] = {
+    "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": ("USD Coin", "2"),  # USDC, Base mainnet
+    "0x036cbd53842c5426634e7929541ec2318f3dcf7e": ("USDC", "2"),      # USDC, Base Sepolia
+}
+
+
+def asset_domain() -> tuple[str, str]:
+    """EIP-712 (name, version) for X402_ASSET: settings first, then the
+    known-asset table, then USDC mainnet's values with a warning."""
+    known = _KNOWN_ASSET_DOMAINS.get(settings.X402_ASSET.lower())
+    if known is None and not settings.X402_ASSET_NAME:
+        logger.warning(
+            f"x402 asset {settings.X402_ASSET} is not in the known-asset table and "
+            "X402_ASSET_NAME is unset; offering name 'USD Coin', which may not match the token"
+        )
+    name = settings.X402_ASSET_NAME or (known[0] if known else "USD Coin")
+    version = settings.X402_ASSET_VERSION or (known[1] if known else "2")
+    return name, version
+
+
 def _build_requirements_object(price_usd: str) -> dict:
     """Build a single PaymentRequirements dict per x402 v2 spec.
 
@@ -44,10 +67,7 @@ def _build_requirements_object(price_usd: str) -> dict:
         "amount": _usd_to_usdc_units(price_usd),
         "payTo": settings.X402_PAY_TO,
         "maxTimeoutSeconds": 300,
-        "extra": {
-            "name": "USD Coin",
-            "version": "2",
-        },
+        "extra": dict(zip(("name", "version"), asset_domain())),
     }
 
 

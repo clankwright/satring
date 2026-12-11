@@ -40,6 +40,10 @@ class Settings:
     X402_PAY_TO: str = os.getenv("X402_PAY_TO", "")           # USDC wallet address
     X402_NETWORK: str = os.getenv("X402_NETWORK", "eip155:8453")  # Base mainnet
     X402_ASSET: str = os.getenv("X402_ASSET", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")  # USDC on Base
+    # EIP-712 domain of X402_ASSET (the token's own name() and version()).
+    # Leave empty to use the known-asset table in app/x402.py.
+    X402_ASSET_NAME: str = os.getenv("X402_ASSET_NAME", "")
+    X402_ASSET_VERSION: str = os.getenv("X402_ASSET_VERSION", "")
 
     # USD prices (parallel to sat prices)
     AUTH_SUBMIT_PRICE_USD: str = os.getenv("AUTH_SUBMIT_PRICE_USD", "0.50")

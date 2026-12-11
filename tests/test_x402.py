@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import HTTPException
 
+from app.config import settings
 from app.x402 import build_payment_required, parse_payment_signature, verify_and_settle_x402
 
 
@@ -118,3 +119,26 @@ class TestVerifyAndSettleX402:
             with pytest.raises(HTTPException) as exc_info:
                 await verify_and_settle_x402({"txHash": "0xabc"}, {"scheme": "exact"})
             assert exc_info.value.status_code == 402
+
+
+class TestAssetDomain:
+    """The offer's extra.name/version must match the token's own EIP-712 domain."""
+
+    def _extra(self):
+        decoded = json.loads(base64.b64decode(build_payment_required("0.01", "x")))
+        return decoded["accepts"][0]["extra"]
+
+    def test_base_mainnet_usdc(self):
+        with patch.object(settings, "X402_ASSET", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"):
+            assert self._extra() == {"name": "USD Coin", "version": "2"}
+
+    def test_base_sepolia_usdc(self):
+        with patch.object(settings, "X402_NETWORK", "eip155:84532"), \
+             patch.object(settings, "X402_ASSET", "0x036CbD53842c5426634e7929541eC2318f3dCF7e"):
+            assert self._extra() == {"name": "USDC", "version": "2"}
+
+    def test_settings_override(self):
+        with patch.object(settings, "X402_ASSET", "0x" + "12" * 20), \
+             patch.object(settings, "X402_ASSET_NAME", "Other Token"), \
+             patch.object(settings, "X402_ASSET_VERSION", "1"):
+            assert self._extra() == {"name": "Other Token", "version": "1"}
