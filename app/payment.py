@@ -188,7 +188,7 @@ async def require_payment(
         body["how_to_pay"]["x402"] = {
             "steps": [
                 "1. Decode base64 PAYMENT-REQUIRED header to get payment details",
-                "2. Send USDC to the payTo address on Base (eip155:8453)",
+                f"2. Sign a USDC payment to the payTo address on {settings.X402_NETWORK}",
                 "3. Retry with header: PAYMENT-SIGNATURE <base64-signed-payload>",
             ],
             "docs": f"{base}/.well-known/x402",
