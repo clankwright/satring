@@ -68,6 +68,7 @@ class Service(Base):
 
     categories = relationship("Category", secondary=service_categories, back_populates="services")
     ratings = relationship("Rating", back_populates="service", cascade="all, delete-orphan")
+    probe_history = relationship("ProbeHistory", back_populates="service", cascade="all, delete-orphan")
 
 
 class ProbeHistory(Base):
@@ -82,7 +83,7 @@ class ProbeHistory(Base):
     status_code = Column(Integer, nullable=True)
     error = Column(String(200), nullable=True)
 
-    service = relationship("Service", backref="probe_history")
+    service = relationship("Service", back_populates="probe_history")
 
 
 class ConsumedPayment(Base):

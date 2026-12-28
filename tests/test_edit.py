@@ -5,8 +5,8 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Service, Rating
-from app.utils import generate_edit_token, hash_token, verify_edit_token
+from app.models import ProbeHistory, Service, Rating
+from app.utils import generate_edit_token, hash_token, verify_edit_token, utc_now
 
 
 # ---------------------------------------------------------------------------
@@ -401,3 +401,32 @@ class TestDeleteLifecycle:
         """After deletes, zero services should be left in the DB."""
         count = (await class_db.execute(select(func.count(Service.id)))).scalar()
         assert count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["api", "web"])
+async def test_delete_service_with_probe_history(client: AsyncClient, db: AsyncSession, surface: str):
+    """Deleting a probed service removes its probe history instead of failing on the NOT NULL foreign key."""
+    resp = await client.post("/api/v1/services", json={
+        "name": "Probed", "url": "https://probed.example.com", "category_ids": [9],
+    })
+    assert resp.status_code == 201
+    data = resp.json()
+    db.add(ProbeHistory(service_id=data["id"], probed_at=utc_now(), status="down"))
+    await db.commit()
+
+    if surface == "api":
+        resp = await client.delete(
+            f"/api/v1/services/{data['slug']}", headers={"X-Edit-Token": data["edit_token"]},
+        )
+        assert resp.status_code == 200
+    else:
+        resp = await client.post(
+            f"/services/{data['slug']}/delete", data={"edit_token": data["edit_token"]}, follow_redirects=False,
+        )
+        assert resp.status_code == 303
+
+    assert (await db.execute(select(Service).where(Service.id == data["id"]))).scalars().first() is None
+    assert (await db.execute(
+        select(ProbeHistory).where(ProbeHistory.service_id == data["id"])
+    )).scalars().all() == []
