@@ -19,6 +19,37 @@ async def get_db():
         yield session
 
 
+async def migrate_naive_timestamps(conn) -> list[str]:
+    """Convert timestamp columns to the timestamptz the models declare.
+
+    Tables created before the models used timezone=True still have timestamp
+    without time zone. Their values are UTC. Returns the converted columns;
+    does nothing once the schema matches.
+    """
+    result = await conn.execute(sqlalchemy.text(
+        "SELECT table_name, column_name FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND data_type = 'timestamp without time zone'"
+    ))
+    naive = {(row[0], row[1]) for row in result.fetchall()}
+
+    converted = []
+    for table in Base.metadata.sorted_tables:
+        cols = [
+            c.name for c in table.columns
+            if isinstance(c.type, sqlalchemy.DateTime) and c.type.timezone
+            and (table.name, c.name) in naive
+        ]
+        if not cols:
+            continue
+        # One statement per table, so each table is rewritten only once.
+        changes = ", ".join(
+            f"ALTER COLUMN {c} TYPE TIMESTAMPTZ USING {c} AT TIME ZONE 'UTC'" for c in cols
+        )
+        await conn.execute(sqlalchemy.text(f"ALTER TABLE {table.name} {changes}"))
+        converted.extend(f"{table.name}.{c}" for c in cols)
+    return converted
+
+
 async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -28,6 +59,8 @@ async def init_db():
     async with engine.begin() as conn:
         if conn.dialect.name != "postgresql":
             return
+        await migrate_naive_timestamps(conn)
+
         result = await conn.execute(sqlalchemy.text(
             "SELECT column_name FROM information_schema.columns WHERE table_name = 'services'"
         ))

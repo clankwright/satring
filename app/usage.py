@@ -89,18 +89,6 @@ _NORMALIZE_PATTERNS = [
 ]
 
 
-def _naive_utc(dt: datetime) -> datetime:
-    """UTC value for timestamp-without-time-zone columns.
-
-    route_usage, usage_detail, and agent_usage.hour are timestamp without
-    time zone. Comparing those values with timezone-aware datetimes raises
-    TypeError in the ORM.
-    """
-    if dt.tzinfo is not None:
-        return dt.astimezone(timezone.utc).replace(tzinfo=None)
-    return dt
-
-
 def _normalize_path(path: str) -> str:
     """Replace dynamic path segments with placeholders to bound cardinality."""
     for pattern, replacement in _NORMALIZE_PATTERNS:
@@ -221,7 +209,7 @@ async def flush() -> None:
         try:
             async with async_session() as db:
                 for (route, source, hour_key), count in snapshot.items():
-                    hour = _naive_utc(datetime.fromisoformat(hour_key))
+                    hour = datetime.fromisoformat(hour_key)
                     unique = ip_counts.get((route, source, hour_key), 0)
                     result = await db.execute(
                         select(RouteUsage).where(
@@ -245,7 +233,7 @@ async def flush() -> None:
 
                 # Flush detail buffer
                 for (dimension, value, hour_key), count in detail_snapshot.items():
-                    hour = _naive_utc(datetime.fromisoformat(hour_key))
+                    hour = datetime.fromisoformat(hour_key)
                     unique = detail_ip_counts.get((dimension, value, hour_key), 0)
                     result = await db.execute(
                         select(UsageDetail).where(
@@ -266,7 +254,7 @@ async def flush() -> None:
 
                 # Flush agent buffer
                 for (agent_class, hour_key), count in agent_snapshot.items():
-                    hour = _naive_utc(datetime.fromisoformat(hour_key))
+                    hour = datetime.fromisoformat(hour_key)
                     unique = agent_ip_counts.get((agent_class, hour_key), 0)
                     result = await db.execute(
                         select(AgentUsage).where(
@@ -284,11 +272,8 @@ async def flush() -> None:
                             hour=hour, hit_count=count, unique_ips=unique,
                         ))
 
-                # Purge old data. Leave the comparison to the database: this session
-                # already holds usage rows, and comparing them in Python raises
-                # TypeError when the column's time zone awareness differs from the
-                # cutoff's (it varies between older and newly created databases).
-                cutoff = _naive_utc(utc_now()) - timedelta(days=USAGE_RETENTION_DAYS)
+                # Purge old data in the database only; this session is done with its rows.
+                cutoff = utc_now() - timedelta(days=USAGE_RETENTION_DAYS)
                 await db.execute(
                     delete(RouteUsage).where(RouteUsage.hour < cutoff),
                     execution_options={"synchronize_session": False},
@@ -342,8 +327,7 @@ async def _update_service_hit_counts() -> None:
     Uses a single SQL UPDATE with correlated subqueries for efficiency.
     Runs after each flush cycle to keep counts fresh.
     """
-    # Same naive-UTC rule as flush(): these columns have no time zone.
-    now = _naive_utc(utc_now())
+    now = utc_now()
     seven_ago = now - timedelta(days=7)
     thirty_ago = now - timedelta(days=30)
 

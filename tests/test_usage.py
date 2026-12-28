@@ -5,7 +5,6 @@ import pytest_asyncio
 from datetime import datetime, timedelta, timezone
 
 from httpx import ASGITransport, AsyncClient
-import sqlalchemy
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 
@@ -152,49 +151,37 @@ async def test_aggregation(usage_db, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("naive_columns", [True, False])
-async def test_flush_merges_existing_hour_rows(usage_db, monkeypatch, naive_columns):
-    """A flush updates existing rows and purges expired ones on either schema.
-
-    Production's hour columns are timestamp without time zone; databases
-    created from the current models have timestamp with time zone.
-    """
+async def test_flush_merges_existing_hour_rows(usage_db, monkeypatch):
+    """A flush adds to the existing row for the hour and purges expired rows."""
     from app import usage as usage_mod
 
     engine, _session = usage_db
     test_session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     monkeypatch.setattr(usage_mod, "async_session", test_session_factory)
 
-    if naive_columns:
-        async with engine.begin() as conn:
-            for table in ("route_usage", "usage_detail", "agent_usage"):
-                await conn.execute(sqlalchemy.text(
-                    f"ALTER TABLE {table} ALTER COLUMN hour TYPE timestamp USING hour AT TIME ZONE 'UTC'"
-                ))
-
-    naive_hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0, tzinfo=None)
+    hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
     async with test_session_factory() as db:
         db.add(RouteUsage(
-            route="/naive-hour", source="web", hour=naive_hour,
+            route="/existing-hour", source="web", hour=hour,
             hit_count=4, unique_ips=1,
         ))
         db.add(RouteUsage(
             route="/expired", source="web",
-            hour=naive_hour - timedelta(days=usage_mod.USAGE_RETENTION_DAYS + 2),
+            hour=hour - timedelta(days=usage_mod.USAGE_RETENTION_DAYS + 2),
             hit_count=1, unique_ips=1,
         ))
         await db.commit()
 
-    record_hit("/naive-hour", "web", "1.2.3.4")
+    record_hit("/existing-hour", "web", "1.2.3.4")
     await flush()
 
     async with test_session_factory() as check_db:
         rows = (await check_db.execute(
-            select(RouteUsage).where(RouteUsage.route == "/naive-hour")
+            select(RouteUsage).where(RouteUsage.route == "/existing-hour")
         )).scalars().all()
         assert len(rows) == 1
         assert rows[0].hit_count == 5
-        assert (rows[0].hour.tzinfo is None) == naive_columns
+        assert rows[0].hour == hour
 
         expired = (await check_db.execute(
             select(RouteUsage).where(RouteUsage.route == "/expired")
