@@ -284,18 +284,22 @@ async def flush() -> None:
                             hour=hour, hit_count=count, unique_ips=unique,
                         ))
 
-                # Purge old data. hour columns are timestamp without time zone,
-                # and this session already holds those rows, so the cutoff must
-                # be naive UTC or the ORM comparison raises TypeError.
+                # Purge old data. Leave the comparison to the database: this session
+                # already holds usage rows, and comparing them in Python raises
+                # TypeError when the column's time zone awareness differs from the
+                # cutoff's (it varies between older and newly created databases).
                 cutoff = _naive_utc(utc_now()) - timedelta(days=USAGE_RETENTION_DAYS)
                 await db.execute(
-                    delete(RouteUsage).where(RouteUsage.hour < cutoff)
+                    delete(RouteUsage).where(RouteUsage.hour < cutoff),
+                    execution_options={"synchronize_session": False},
                 )
                 await db.execute(
-                    delete(UsageDetail).where(UsageDetail.hour < cutoff)
+                    delete(UsageDetail).where(UsageDetail.hour < cutoff),
+                    execution_options={"synchronize_session": False},
                 )
                 await db.execute(
-                    delete(AgentUsage).where(AgentUsage.hour < cutoff)
+                    delete(AgentUsage).where(AgentUsage.hour < cutoff),
+                    execution_options={"synchronize_session": False},
                 )
 
                 await db.commit()

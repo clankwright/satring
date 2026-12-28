@@ -5,6 +5,7 @@ import pytest_asyncio
 from datetime import datetime, timedelta, timezone
 
 from httpx import ASGITransport, AsyncClient
+import sqlalchemy
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 
@@ -151,11 +152,12 @@ async def test_aggregation(usage_db, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_flush_merges_naive_hour_rows(usage_db, monkeypatch):
-    """Existing usage rows store hour as timestamp without time zone.
+@pytest.mark.parametrize("naive_columns", [True, False])
+async def test_flush_merges_existing_hour_rows(usage_db, monkeypatch, naive_columns):
+    """A flush updates existing rows and purges expired ones on either schema.
 
-    A flush must update those rows instead of raising TypeError when the
-    ORM compares them with a timezone-aware cutoff.
+    Production's hour columns are timestamp without time zone; databases
+    created from the current models have timestamp with time zone.
     """
     from app import usage as usage_mod
 
@@ -163,11 +165,23 @@ async def test_flush_merges_naive_hour_rows(usage_db, monkeypatch):
     test_session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     monkeypatch.setattr(usage_mod, "async_session", test_session_factory)
 
+    if naive_columns:
+        async with engine.begin() as conn:
+            for table in ("route_usage", "usage_detail", "agent_usage"):
+                await conn.execute(sqlalchemy.text(
+                    f"ALTER TABLE {table} ALTER COLUMN hour TYPE timestamp USING hour AT TIME ZONE 'UTC'"
+                ))
+
     naive_hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0, tzinfo=None)
     async with test_session_factory() as db:
         db.add(RouteUsage(
             route="/naive-hour", source="web", hour=naive_hour,
             hit_count=4, unique_ips=1,
+        ))
+        db.add(RouteUsage(
+            route="/expired", source="web",
+            hour=naive_hour - timedelta(days=usage_mod.USAGE_RETENTION_DAYS + 2),
+            hit_count=1, unique_ips=1,
         ))
         await db.commit()
 
@@ -180,7 +194,12 @@ async def test_flush_merges_naive_hour_rows(usage_db, monkeypatch):
         )).scalars().all()
         assert len(rows) == 1
         assert rows[0].hit_count == 5
-        assert rows[0].hour.tzinfo is None
+        assert (rows[0].hour.tzinfo is None) == naive_columns
+
+        expired = (await check_db.execute(
+            select(RouteUsage).where(RouteUsage.route == "/expired")
+        )).scalars().all()
+        assert expired == []
 
 
 @pytest.mark.asyncio
