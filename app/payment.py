@@ -62,13 +62,17 @@ async def require_payment(
     price_usd: str,
     memo: str,
     db: AsyncSession | None = None,
+    commit: bool = True,
 ) -> dict | None:
     """Unified payment gate supporting L402, x402, and MPP protocols.
 
     Returns None (L402/MPP path or test mode) or a settlement dict (x402 path).
     Raises HTTPException(402) with appropriate challenge headers if unpaid.
 
-    Pass `db` to enable replay protection via ConsumedPayment table.
+    Pass `db` to enable replay protection via ConsumedPayment table. The payment
+    is committed as used right away. Routes that store what was paid for pass
+    commit=False and commit both together, so a failed submission doesn't use
+    up the payment.
     """
     # Test mode bypass
     if not payments_enabled():
@@ -82,12 +86,16 @@ async def require_payment(
     # L402 auth header present: delegate to L402 handler
     if has_l402:
         await require_l402(request=request, db=db, amount_sats=amount_sats, memo=memo)
+        if db is not None and commit:
+            await db.commit()
         setattr(request.state, PAID_STATE, {"_protocol": "l402"})
         return None
 
     # MPP Payment auth header present: delegate to MPP handler
     if has_mpp:
         mpp_result = await require_mpp(request=request, db=db, amount_sats=amount_sats, memo=memo)
+        if db is not None and commit:
+            await db.commit()
         # Return receipt info so callers can attach Payment-Receipt header
         if mpp_result:
             mpp_result["_protocol"] = "mpp"
@@ -119,6 +127,8 @@ async def require_payment(
                     detail={"x402Version": 2, "error": "payment_already_used", "transaction": tx_hash},
                     headers={"PAYMENT-RESPONSE": encode_payment_response(settlement)},
                 )
+            if commit:
+                await db.commit()
 
         settlement["_protocol"] = "x402"
         setattr(request.state, PAID_STATE, settlement)

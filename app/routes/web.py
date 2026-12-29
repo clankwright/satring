@@ -1102,6 +1102,7 @@ async def reputation_result(request: Request, slug: str, payment_hash: str = "",
             return HTMLResponse("Payment already used.", status_code=402)
 
     data = await build_reputation_data(db, slug)
+    await db.commit()  # the payment is now used
     return templates.TemplateResponse(request, "services/_reputation_result.html", {"data": data})
 
 
@@ -1147,6 +1148,7 @@ async def service_analytics_result(request: Request, slug: str, payment_hash: st
             return HTMLResponse("Payment already used.", status_code=402)
 
     data = await build_service_analytics(db, slug)
+    await db.commit()  # the payment is now used
     return templates.TemplateResponse(request, "services/_service_analytics_result.html", {"data": data})
 
 
@@ -1185,6 +1187,7 @@ async def analytics_result(request: Request, payment_hash: str = "", db: AsyncSe
             return HTMLResponse("Payment already used.", status_code=402)
 
     data = await build_analytics_data(db)
+    await db.commit()  # the payment is now used
     return templates.TemplateResponse(request, "services/_analytics_result.html", {"data": data})
 
 

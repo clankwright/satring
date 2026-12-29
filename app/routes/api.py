@@ -1240,6 +1240,7 @@ async def create_service(request: Request, body: ServiceCreate = None, backgroun
             price_usd=settings.AUTH_SUBMIT_PRICE_USD,
             memo="satring.com service submission",
             db=db,
+            commit=False,
         )
         raise HTTPException(status_code=422, detail="Request body required")
     url_str = normalize_url(str(body.url))
@@ -1265,6 +1266,7 @@ async def create_service(request: Request, body: ServiceCreate = None, backgroun
         price_usd=settings.AUTH_SUBMIT_PRICE_USD,
         memo="satring.com service submission",
         db=db,
+        commit=False,
     )
 
     from app.utils import unique_slug
@@ -1550,6 +1552,7 @@ async def create_rating(request: Request, slug: str, body: RatingCreate = None, 
             price_usd=settings.AUTH_REVIEW_PRICE_USD,
             memo="satring.com review submission",
             db=db,
+            commit=False,
         )
         raise HTTPException(status_code=422, detail="Request body required")
     await require_payment(
@@ -1558,6 +1561,7 @@ async def create_rating(request: Request, slug: str, body: RatingCreate = None, 
         price_usd=settings.AUTH_REVIEW_PRICE_USD,
         memo="satring.com review submission",
         db=db,
+        commit=False,
     )
     service = await get_service_or_404(db, slug)
     rating = Rating(
@@ -1600,6 +1604,7 @@ async def analytics(request: Request, db: AsyncSession = Depends(get_db)):
              responses={402: _402_RESPONSE},
              openapi_extra=_payment_extra(settings.AUTH_REPUTATION_PRICE_USD, "Service reputation report"))
 async def reputation(request: Request, slug: str, db: AsyncSession = Depends(get_db)):
+    await get_service_or_404(db, slug)  # before taking payment
     await require_payment(
         request=request,
         amount_sats=settings.AUTH_REPUTATION_PRICE_SATS,
@@ -1614,6 +1619,7 @@ async def reputation(request: Request, slug: str, db: AsyncSession = Depends(get
              responses={402: _402_RESPONSE},
              openapi_extra=_payment_extra(settings.AUTH_SERVICE_ANALYTICS_PRICE_USD, "Per-service health analytics"))
 async def service_analytics(request: Request, slug: str, db: AsyncSession = Depends(get_db)):
+    await get_service_or_404(db, slug)  # before taking payment
     await require_payment(
         request=request,
         amount_sats=settings.AUTH_SERVICE_ANALYTICS_PRICE_SATS,
