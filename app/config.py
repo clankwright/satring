@@ -36,7 +36,11 @@ class Settings:
     BASE_URL: str = os.getenv("BASE_URL", "https://satring.com")
 
     # x402 settings
-    X402_FACILITATOR_URL: str = os.getenv("X402_FACILITATOR_URL", "https://facilitator.xpay.sh")
+    # Comma-separated, in order of preference. Later ones are used only when an
+    # earlier one can't check a payment.
+    X402_FACILITATOR_URLS: str = os.getenv(
+        "X402_FACILITATOR_URLS", "https://facilitator.payai.network,https://x402.dexter.cash"
+    )
     X402_PAY_TO: str = os.getenv("X402_PAY_TO", "")           # USDC wallet address
     X402_NETWORK: str = os.getenv("X402_NETWORK", "eip155:8453")  # Base mainnet
     X402_ASSET: str = os.getenv("X402_ASSET", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")  # USDC on Base

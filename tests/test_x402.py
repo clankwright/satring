@@ -4,6 +4,7 @@ import base64
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
@@ -118,7 +119,7 @@ class TestVerifyAndSettleX402:
 
             with pytest.raises(HTTPException) as exc_info:
                 await verify_and_settle_x402({"txHash": "0xabc"}, {"scheme": "exact"})
-            assert exc_info.value.status_code == 402
+            assert exc_info.value.status_code == 502
 
 
 class TestAssetDomain:
@@ -142,3 +143,84 @@ class TestAssetDomain:
              patch.object(settings, "X402_ASSET_NAME", "Other Token"), \
              patch.object(settings, "X402_ASSET_VERSION", "1"):
             assert self._extra() == {"name": "Other Token", "version": "1"}
+
+
+class TestFacilitatorFailover:
+    """The backup is used only when nothing can have been collected yet."""
+
+    A, B = "https://a.example", "https://b.example"
+    VALID = (200, {"isValid": True})
+    SETTLED = (200, {"success": True, "transaction": "0xabc"})
+
+    async def _run(self, replies: dict):
+        """Pay against scripted replies; return (result or HTTPException, URLs called)."""
+        calls = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(str(request.url))
+            reply = replies[str(request.url)]
+            if isinstance(reply, Exception):
+                raise reply
+            status, body = reply
+            return httpx.Response(status, json=body) if isinstance(body, dict) else httpx.Response(status, text=body)
+
+        real = httpx.AsyncClient
+        with patch.object(settings, "X402_FACILITATOR_URLS", f"{self.A}/, {self.B}"), \
+             patch("app.x402.httpx.AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler))):
+            try:
+                return await verify_and_settle_x402({"p": 1}, {"scheme": "exact"}), calls
+            except HTTPException as e:
+                return e, calls
+
+    @pytest.mark.anyio
+    async def test_primary_is_used_when_up(self):
+        result, calls = await self._run({f"{self.A}/verify": self.VALID, f"{self.A}/settle": self.SETTLED})
+        assert result["transaction"] == "0xabc"
+        assert calls == [f"{self.A}/verify", f"{self.A}/settle"]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("outage", [
+        httpx.ConnectError("down"), httpx.ReadTimeout("slow"),
+        (503, {"message": "Service Unavailable"}), (429, "slow down"), (401, "Unauthorized"),
+        (200, "<html>parked</html>"),
+    ])
+    async def test_backup_verifies_and_settles_when_primary_is_down(self, outage):
+        result, calls = await self._run({
+            f"{self.A}/verify": outage, f"{self.B}/verify": self.VALID, f"{self.B}/settle": self.SETTLED,
+        })
+        assert result["transaction"] == "0xabc"
+        assert calls == [f"{self.A}/verify", f"{self.B}/verify", f"{self.B}/settle"]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("status", [200, 400])
+    async def test_refused_payment_is_not_tried_elsewhere(self, status):
+        result, calls = await self._run({
+            f"{self.A}/verify": (status, {"isValid": False, "invalidReason": "insufficient_funds"}),
+        })
+        assert result.status_code == 402
+        assert "insufficient_funds" in result.detail
+        assert calls == [f"{self.A}/verify"]
+
+    @pytest.mark.anyio
+    async def test_all_down_is_503(self):
+        result, calls = await self._run({
+            f"{self.A}/verify": (503, "x"), f"{self.B}/verify": httpx.ConnectError("down"),
+        })
+        assert result.status_code == 503
+        assert "not been charged" in result.detail
+        assert len(calls) == 2
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("answer", [httpx.ReadTimeout("slow"), (500, "oops"), (200, "not json")])
+    async def test_unconfirmed_settlement_is_502_and_never_retried(self, answer):
+        result, calls = await self._run({f"{self.A}/verify": self.VALID, f"{self.A}/settle": answer})
+        assert result.status_code == 502
+        assert calls == [f"{self.A}/verify", f"{self.A}/settle"]
+
+    @pytest.mark.anyio
+    async def test_rejected_settlement_is_402(self):
+        result, calls = await self._run({
+            f"{self.A}/verify": self.VALID, f"{self.A}/settle": (200, {"success": False, "errorReason": "nope"}),
+        })
+        assert result.status_code == 402
+        assert len(calls) == 2

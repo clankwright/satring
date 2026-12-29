@@ -1526,12 +1526,13 @@ async def llms_txt():
 async def well_known_x402():
     """x402 payment discovery endpoint."""
     from app.config import x402_enabled
+    from app.x402 import facilitator_urls
     base = settings.BASE_URL.rstrip("/")
     data = {
         "protocol": "x402",
         "version": "2",
         "enabled": x402_enabled(),
-        "facilitator": settings.X402_FACILITATOR_URL,
+        "facilitator": next(iter(facilitator_urls()), ""),
         "network": settings.X402_NETWORK,
         "asset": settings.X402_ASSET,
         "payTo": settings.X402_PAY_TO or None,

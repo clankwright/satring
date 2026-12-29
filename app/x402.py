@@ -1,7 +1,7 @@
 """x402 protocol implementation: build challenges, parse signatures, facilitator calls.
 
 Implements the x402 v2 protocol directly (no heavy web3/ethers deps).
-The protocol is JSON + base64 + HTTP calls to the facilitator (xpay.sh).
+The protocol is JSON + base64 + HTTP calls to a facilitator (see X402_FACILITATOR_URLS).
 """
 
 import asyncio
@@ -210,71 +210,97 @@ def _well_formed(payment_payload: dict) -> bool:
     )
 
 
+def facilitator_urls() -> list[str]:
+    """Configured facilitators, in order of preference."""
+    return [u.strip().rstrip("/") for u in settings.X402_FACILITATOR_URLS.split(",") if u.strip()]
+
+
+def _json_object(resp) -> dict:
+    """The response's JSON object, or {} if it isn't one."""
+    try:
+        data = resp.json()
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+async def _verify(client: httpx.AsyncClient, request_body: dict) -> str:
+    """Verify a payment and return the facilitator that accepted it.
+
+    Moves to the next facilitator only when one gives no verdict (down, rate
+    limited, garbage reply). A verdict is final: a refused payment is never
+    tried elsewhere. Nothing has been charged at this stage.
+    """
+    refused_request = ""
+    for facilitator in facilitator_urls():
+        try:
+            resp = await client.post(f"{facilitator}/verify", json=request_body)
+        except httpx.HTTPError as e:
+            logger.warning(f"x402 facilitator down: {facilitator} ({type(e).__name__})")
+            continue
+
+        data = _json_object(resp)
+        if data.get("isValid") is True and resp.status_code == 200:
+            return facilitator
+        if data.get("isValid") is False:
+            reason = data.get("invalidReason") or "unknown"
+            logger.warning(f"x402 verify rejected: {reason}")
+            raise HTTPException(status_code=402, detail=f"x402 payment invalid: {reason}")
+
+        logger.warning(f"x402 facilitator down: {facilitator} (HTTP {resp.status_code}): {resp.text[:200]}")
+        if resp.status_code in (400, 422):
+            refused_request = resp.text[:200]
+
+    if refused_request:
+        raise HTTPException(status_code=402, detail=f"x402 payment verification failed: {refused_request}")
+    logger.error("x402 unavailable: no facilitator could verify a payment")
+    raise HTTPException(
+        status_code=503,
+        detail="x402 payments are temporarily unavailable. You have not been charged. Retry later or pay with Lightning.",
+    )
+
+
 async def verify_and_settle_x402(
     payment_payload: dict,
     requirements_object: dict,
 ) -> dict:
-    """POST to facilitator /verify, then /settle. Return settlement response.
+    """Verify, then settle with the same facilitator. Return settlement response.
 
     Args:
         payment_payload: Decoded JSON from the PAYMENT-SIGNATURE header.
         requirements_object: Decoded PaymentRequirements dict (not base64).
 
-    Raises HTTPException on failure.
+    Raises HTTPException on failure. Settlement is never retried elsewhere: a
+    failed answer doesn't prove the payment wasn't collected.
     """
-    facilitator = settings.X402_FACILITATOR_URL.rstrip("/")
-    timeout = httpx.Timeout(30.0)
-
     request_body = {
         "x402Version": 2,
         "paymentPayload": payment_payload,
         "paymentRequirements": requirements_object,
     }
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        # Verify
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+        facilitator = await _verify(client, request_body)
+
+        unconfirmed = HTTPException(
+            status_code=502,
+            detail="x402 settlement could not be confirmed. Check your wallet for the transfer before paying again.",
+        )
         try:
-            verify_resp = await client.post(
-                f"{facilitator}/verify",
-                json=request_body,
-            )
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.HTTPError):
-            raise HTTPException(status_code=502, detail="x402 facilitator unreachable")
+            settle_resp = await client.post(f"{facilitator}/settle", json=request_body)
+        except httpx.HTTPError as e:
+            logger.error(f"x402 settle unconfirmed: {facilitator} ({type(e).__name__})")
+            raise unconfirmed
 
-        if verify_resp.status_code != 200:
-            detail = verify_resp.text[:200] if verify_resp.text else "Verification failed"
-            logger.warning(f"x402 verify failed: {detail}")
-            raise HTTPException(status_code=402, detail=f"x402 payment verification failed: {detail}")
-
-        try:
-            verify_data = verify_resp.json()
-        except Exception:
-            raise HTTPException(status_code=502, detail="x402 facilitator returned invalid JSON on verify")
-
-        if not verify_data.get("isValid"):
-            reason = verify_data.get("invalidReason", "unknown")
-            logger.warning(f"x402 verify rejected: {reason}")
-            raise HTTPException(status_code=402, detail=f"x402 payment invalid: {reason}")
-
-        # Settle
-        try:
-            settle_resp = await client.post(
-                f"{facilitator}/settle",
-                json=request_body,
-            )
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.HTTPError):
-            logger.error("x402 facilitator unreachable during settlement (verify succeeded)")
-            raise HTTPException(status_code=502, detail="x402 facilitator unreachable during settlement")
+        settle_data = _json_object(settle_resp)
+        if settle_resp.status_code >= 500 or (settle_resp.status_code == 200 and "success" not in settle_data):
+            logger.error(f"x402 settle unconfirmed: {facilitator} (HTTP {settle_resp.status_code}): {settle_resp.text[:200]}")
+            raise unconfirmed
 
         if settle_resp.status_code != 200:
             detail = settle_resp.text[:200] if settle_resp.text else "Settlement failed"
-            logger.error(f"x402 settle HTTP error: {detail}")
+            logger.error(f"x402 settle HTTP error: {facilitator}: {detail}")
             raise HTTPException(status_code=402, detail=f"x402 settlement failed: {detail}")
-
-        try:
-            settle_data = settle_resp.json()
-        except Exception:
-            raise HTTPException(status_code=502, detail="x402 facilitator returned invalid JSON on settle")
 
         if not settle_data.get("success"):
             reason = settle_data.get("errorReason", "unknown")
@@ -287,7 +313,7 @@ async def verify_and_settle_x402(
 
         tx_hash = settle_data.get("transaction", "")
         payer = settle_data.get("payer", "")
-        logger.info(f"x402 settlement OK: tx={tx_hash} payer={payer}")
+        logger.info(f"x402 settlement OK via {facilitator}: tx={tx_hash} payer={payer}")
 
         return settle_data
 
@@ -308,6 +334,8 @@ def _x402_error(
         ),
         "Cache-Control": "no-store",
     }
+    if status == 503:
+        headers["Retry-After"] = "300"
     settlement = extra.pop("settlement", None)
     if settlement:
         headers["PAYMENT-RESPONSE"] = encode_payment_response(settlement)
