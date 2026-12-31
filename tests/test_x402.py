@@ -183,6 +183,12 @@ class TestFacilitatorFailover:
         httpx.ConnectError("down"), httpx.ReadTimeout("slow"),
         (503, {"message": "Service Unavailable"}), (429, "slow down"), (401, "Unauthorized"),
         (200, "<html>parked</html>"),
+        (200, {"isValid": False, "invalidReason": "This facilitator cannot settle on Base right now: "
+               "its own wallet there has no funds for the network fee."}),
+        (503, {"isValid": False, "invalidCode": "policy:price_unavailable",
+               "invalidReason": "Current settlement pricing is unavailable; retry shortly."}),
+        (503, {"isValid": False, "invalidReason": "insufficient_funds"}),
+        (200, {"isValid": False, "invalidReason": "unexpected_verify_error"}),
     ])
     async def test_backup_verifies_and_settles_when_primary_is_down(self, outage):
         result, calls = await self._run({
@@ -200,6 +206,24 @@ class TestFacilitatorFailover:
         assert result.status_code == 402
         assert "insufficient_funds" in result.detail
         assert calls == [f"{self.A}/verify"]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("reason", ["invalid_exact_evm_signature", "Invalid signature", "Insufficient balance", None])
+    async def test_refusal_wordings_are_402(self, reason):
+        result, calls = await self._run({f"{self.A}/verify": (200, {"isValid": False, "invalidReason": reason})})
+        assert result.status_code == 402
+        assert calls == [f"{self.A}/verify"]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("status", [200, 400, 503])
+    async def test_outage_reported_as_invalid_payment_is_503(self, status):
+        result, calls = await self._run({
+            f"{self.A}/verify": (503, "x"),
+            f"{self.B}/verify": (status, {"isValid": False, "invalidReason": "This facilitator cannot settle on Base right now."}),
+        })
+        assert result.status_code == 503
+        assert "not been charged" in result.detail
+        assert len(calls) == 2
 
     @pytest.mark.anyio
     async def test_all_down_is_503(self):

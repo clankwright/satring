@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import logging
+import re
 
 import httpx
 from fastapi import HTTPException, Request
@@ -224,12 +225,28 @@ def _json_object(resp) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _refusal(status: int, data: dict) -> str:
+    """Why the facilitator refused the payment, or "" if that isn't what it said.
+
+    Some report their own outage as isValid: false, with a sentence such as
+    "This facilitator cannot settle on Base right now". A fault in the payment
+    is a code (insufficient_funds) or starts with "invalid" or "insufficient".
+    """
+    if data.get("isValid") is not False or status >= 500 or status == 429:
+        return ""
+    reason = str(data.get("invalidReason") or "unknown")
+    if re.match(r"(?i)(invalid|insufficient)[ _]", reason):
+        return reason
+    is_code = re.fullmatch(r"[a-z0-9_]+", reason) and not reason.startswith("unexpected_")
+    return reason if is_code else ""
+
+
 async def _verify(client: httpx.AsyncClient, request_body: dict) -> str:
     """Verify a payment and return the facilitator that accepted it.
 
     Moves to the next facilitator only when one gives no verdict (down, rate
-    limited, garbage reply). A verdict is final: a refused payment is never
-    tried elsewhere. Nothing has been charged at this stage.
+    limited, can't settle, garbage reply). A verdict is final: a refused payment
+    is never tried elsewhere. Nothing has been charged at this stage.
     """
     refused_request = ""
     for facilitator in facilitator_urls():
@@ -242,13 +259,12 @@ async def _verify(client: httpx.AsyncClient, request_body: dict) -> str:
         data = _json_object(resp)
         if data.get("isValid") is True and resp.status_code == 200:
             return facilitator
-        if data.get("isValid") is False:
-            reason = data.get("invalidReason") or "unknown"
+        if reason := _refusal(resp.status_code, data):
             logger.warning(f"x402 verify rejected: {reason}")
             raise HTTPException(status_code=402, detail=f"x402 payment invalid: {reason}")
 
         logger.warning(f"x402 facilitator down: {facilitator} (HTTP {resp.status_code}): {resp.text[:200]}")
-        if resp.status_code in (400, 422):
+        if resp.status_code in (400, 422) and "isValid" not in data:
             refused_request = resp.text[:200]
 
     if refused_request:

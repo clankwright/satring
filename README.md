@@ -253,7 +253,7 @@ Environment variables (see `.env`):
 | `AUTH_SERVICE_ANALYTICS_PRICE_SATS` | `50` | Cost for per-service health analytics |
 | `AUTH_REPUTATION_PRICE_SATS` | `100` | Cost for reputation lookup |
 | `AUTH_PRICE_SATS` | `100` | Default price for premium endpoints |
-| `X402_FACILITATOR_URLS` | `https://facilitator.payai.network,https://x402.dexter.cash` | x402 facilitators, comma-separated. Later ones are used when an earlier one is down |
+| `X402_FACILITATOR_URLS` | `https://facilitator.payai.network,https://x402.dexter.cash,https://facilitator.radiustech.xyz` | x402 facilitators, comma-separated. Later ones are used when an earlier one is down |
 | `X402_PAY_TO` | — | USDC wallet address (empty = x402 disabled) |
 | `X402_NETWORK` | `eip155:8453` | Chain ID (default: Base mainnet) |
 | `X402_ASSET` | `0x8335...2913` | USDC contract address on Base |
@@ -315,7 +315,7 @@ Tools: `discover_services`, `list_services`, `get_service`, `get_ratings`, `list
 - **FastAPI** + **Jinja2** + **HTMX**: server-rendered with progressive enhancement
 - **SQLAlchemy** (async) + **SQLite**: simple, no external DB needed
 - **L402 / Macaroons**: Lightning-native authentication via [pymacaroons](https://github.com/ecordell/pymacaroons)
-- **x402 / USDC on Base**: stablecoin payments via the [PayAI](https://payai.network) facilitator, with [Dexter](https://dexter.cash) as backup
+- **x402 / USDC on Base**: stablecoin payments via the [PayAI](https://payai.network) facilitator, with [Dexter](https://dexter.cash) and [Radius](https://radiustech.xyz) as backups
 - **MPP**: Machine Payments Protocol Lightning payments via the [Payment HTTP auth scheme](https://paymentauth.org/)
 - **Tailwind CSS** (browser CDN): terminal-themed green-on-black UI
 

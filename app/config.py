@@ -39,7 +39,8 @@ class Settings:
     # Comma-separated, in order of preference. Later ones are used only when an
     # earlier one can't check a payment.
     X402_FACILITATOR_URLS: str = os.getenv(
-        "X402_FACILITATOR_URLS", "https://facilitator.payai.network,https://x402.dexter.cash"
+        "X402_FACILITATOR_URLS",
+        "https://facilitator.payai.network,https://x402.dexter.cash,https://facilitator.radiustech.xyz",
     )
     X402_PAY_TO: str = os.getenv("X402_PAY_TO", "")           # USDC wallet address
     X402_NETWORK: str = os.getenv("X402_NETWORK", "eip155:8453")  # Base mainnet
